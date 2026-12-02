@@ -1,104 +1,141 @@
-// Estação meteorológica com registro de temperatura, umidade do ar e 
-// velocidade do vento (imitação de um anemômetro)
 #include <WiFi.h>
 #include <WiFiClient.h>
 #include <WebServer.h>
-#include "index.h"  //Web page header file
-WebServer server(80);
- 
 #include <DHT.h>
-#define DHTPIN 4
+#include "index.h"
+#include "ThingSpeak.h"
+
+WebServer server(80);
+
+#define DHTPIN 32
 #define DHTTYPE DHT22
 DHT dht(DHTPIN, DHTTYPE);
 
-// Carrega a biblioteca NewPing do sensor ultrassônico
-#include <NewPing.h>
-#define trigger 19
-#define echo 18
-#define max_distancia 300
-// Inicializa o sensor ultrassônico
-NewPing sonar(trigger, echo, max_distancia);
+#define TRIG_PIN 26
+#define ECHO_PIN 27 // Corrigido: movido do GPIO 32 para evitar conflito com o DHT22
 
-//Enter your SSID and PASSWORD
-const char* ssid = "Rede";
-const char* password = "Senha";
- 
+const char* ssid = "Academico";
+const char* password = "AcaPass@177";
+
+unsigned long channelNumber = 3607004;
+const char* writeAPIKey = "2N4NP8WW8DRXIX74";
+
+WiFiClient client;
+
+unsigned long lastThingSpeakUpdate = 0;
+const unsigned long thingSpeakInterval = 20000; // 20 s (mínimo 15 s no plano gratuito)
+
+unsigned long lastSensorRead = 0;
+const unsigned long sensorInterval = 2000; // 2 s (respeita taxa de amostragem do DHT22)
+
+float lastTemp = 0.0;
+float lastHum = 0.0;
+unsigned int lastDistanceCm = 0;
+
+unsigned int readUltrasonicCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  // Timeout de 30000 us (~5 m) evita travamento do loop
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+  if (duration == 0) {
+    return lastDistanceCm;
+  }
+  return (unsigned int)(duration / 58);
+}
+
+void updateSensors() {
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+
+  if (!isnan(t)) lastTemp = t;
+  if (!isnan(h)) lastHum = h;
+
+  lastDistanceCm = readUltrasonicCm();
+}
+
 void handleRoot() {
- String s = MAIN_page; //Read HTML contents
- server.send(200, "text/html", s); //Send web page
+  server.send(200, "text/html", MAIN_page);
 }
- 
-void handleADC() {
-    // send XML file containing input states
-    XML_response();
-}
- 
-void setup()
-{
-  Serial.begin(115200);
-  Serial.println();
-  Serial.println("Inicializando Sketch...");
- 
-/*
-//ESP32 As access point
-  WiFi.mode(WIFI_AP); //Access Point mode
-  WiFi.softAP(ssid, password);
-*/
-//ESP32 connects to your wifi 
-  WiFi.mode(WIFI_STA); //Connectto your wifi
-  WiFi.begin(ssid, password);
- 
-  Serial.println("Connecting to ");
-  Serial.print(ssid);
- 
-  //Wait for WiFi to connect
-  while(WiFi.waitForConnectResult() != WL_CONNECTED){      
-      Serial.print(".");
-    }
-    
-  //If connection successful show IP address in serial monitor
-  Serial.println("");
-  Serial.print("Connected to ");
-  Serial.println(ssid);
-  Serial.print("IP address: ");
-  Serial.println(WiFi.localIP());  //IP address assigned to your ESP
 
-  server.on("/", handleRoot);      //This is display page
-  server.on("/readADC", handleADC);//To get update of ADC Value only
- 
-  server.begin();                  //Start server
-  Serial.println("HTTP server started");
+void XML_response() {
+  String content = "<?xml version=\"1.0\" ?>";
+  content += "<inputs>";
+  content += "<analog>" + String((int)lastTemp) + "</analog>";
+  content += "<analog>" + String((int)lastHum) + "</analog>";
+  content += "<analog>" + String((int)lastDistanceCm) + "</analog>";
+  content += "</inputs>";
+
+  server.sendHeader("Cache-Control", "no-cache");
+  server.send(200, "text/xml", content);
+}
+
+void setupWiFiNonBlocking(unsigned long timeoutMs = 15000) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid, password);
+
+  Serial.print("Conectando ao Wi-Fi ");
+  Serial.println(ssid);
+
+  unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - startAttempt < timeoutMs)) {
+    delay(250);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWi-Fi conectado! IP: " + WiFi.localIP().toString());
+  } else {
+    Serial.println("\nAviso: Wi-Fi ainda nao conectou. Servidor local iniciara mesmo assim.");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\nInicializando Sketch...");
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  digitalWrite(TRIG_PIN, LOW);
+
   dht.begin();
+  setupWiFiNonBlocking();
+  ThingSpeak.begin(client);
+
+  server.on("/", handleRoot);
+  server.on("/readADC", XML_response);
+  server.begin();
+  Serial.println("HTTP server started");
+
+  updateSensors();
 }
- 
-void loop()
-{   
+
+void loop() {
   server.handleClient();
-  delay(1);
-}
-// send the XML file containing analog value
-void XML_response()
-{
-  // read without samples.
-  byte temperature = dht.readTemperature();
-  byte humidity = dht.readHumidity();
-  
-  // Lendo as informações do sensor ultrassônico
-  unsigned int distancia = sonar.convert_cm(sonar.ping_median(5));
-  
-String content = "<?xml version = \"1.0\" ?>";
-    content += "<inputs>";
-    content += "<analog>";
-    content += (int)temperature;
-    content += "</analog>";
-    content += "<analog>";
-    content += (int)humidity;
-    content += "</analog>";
-    content += "<analog>";
-    content += (int)distancia;
-    content += "</analog>";
-    content += "</inputs>"; 
-     
-    server.sendHeader("Cache-Control", "no-cache");
-    server.send(200, "text/xml", content); //Send web page
+
+  unsigned long now = millis();
+
+  if (now - lastSensorRead >= sensorInterval) {
+    lastSensorRead = now;
+    updateSensors();
+  }
+
+  if (WiFi.status() == WL_CONNECTED && (now - lastThingSpeakUpdate >= thingSpeakInterval)) {
+    lastThingSpeakUpdate = now;
+
+    ThingSpeak.setField(1, lastTemp);
+    ThingSpeak.setField(2, lastHum);
+    ThingSpeak.setField(3, (int)lastDistanceCm);
+
+    int statusCode = ThingSpeak.writeFields(channelNumber, writeAPIKey);
+    if (statusCode == 200) {
+      Serial.println("Dados enviados com sucesso ao ThingSpeak!");
+    } else {
+      Serial.println("Erro ao enviar para o ThingSpeak. Codigo HTTP: " + String(statusCode));
+    }
+  }
 }
